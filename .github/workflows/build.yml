@@ -1,0 +1,164 @@
+name: Safirus APK
+run-name: "🛠 Safirus build #${{ github.run_number }}"
+
+on:
+  push:
+    paths-ignore:
+      - "index.html"
+      - "**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  build:
+    name: "📦 Build Safirus APK"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: "📥 Get your code"
+        uses: actions/checkout@v6
+
+      - name: "🗜 Unpack ModuleManager.zip (if you uploaded the zip)"
+        id: unpack
+        run: |
+          if [ -f ModuleManager.zip ]; then unzip -qo ModuleManager.zip; echo "Unzipped ModuleManager.zip"; else echo "No zip found, using uploaded files"; fi
+
+      - name: "🔎 Find the project folder"
+        id: find
+        run: |
+          S=$(find . -name settings.gradle.kts -not -path './.git/*' | head -1)
+          if [ -z "$S" ]; then echo "::error title=Project not found::settings.gradle.kts is missing. Upload ModuleManager.zip to the repo root."; exit 1; fi
+          echo "PROJECT_DIR=$(dirname "$S")" >> "$GITHUB_ENV"
+          echo "Project folder: $(dirname "$S")"
+
+      - name: "✅ Check files"
+        id: check
+        run: |
+          for f in app/build.gradle.kts app/src/main/AndroidManifest.xml app/src/main/java/com/safirus/app/MainActivity.kt; do
+            if [ ! -f "$PROJECT_DIR/$f" ]; then echo "::error title=Missing file::$f is missing from your upload"; exit 1; fi
+          done
+          find "$PROJECT_DIR/app/src" -type f | sort
+
+      - name: "☕ Set up Java 17"
+        id: java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: "🤖 Set up Android SDK"
+        id: android
+        uses: android-actions/setup-android@v4
+
+      - name: "📲 Install Android 15 (API 35)"
+        id: sdk
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: "🐘 Set up Gradle 8.9"
+        id: gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.9"
+
+      - name: "🔨 Build APK"
+        id: build
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g"
+        run: |
+          set -o pipefail
+          gradle assembleDebug --stacktrace --no-daemon 2>&1 | tee build.log
+
+      - name: "📦 Collect APK"
+        id: collect
+        run: cp "$PROJECT_DIR"/app/build/outputs/apk/debug/*.apk Safirus.apk
+
+      - name: "🎉 Build summary"
+        run: |
+          SIZE=$(du -h Safirus.apk | cut -f1)
+          {
+            echo "## ✅ Safirus built successfully"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Build | #${{ github.run_number }} |"
+            echo "| APK size | $SIZE |"
+            echo "| Works on | Android 7+ |"
+            echo ""
+            echo "### 📥 Download"
+            echo "- Open **Releases** on the repo home page and tap **Safirus.apk**"
+            echo "- Direct link: https://github.com/${{ github.repository }}/releases/latest/download/Safirus.apk"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "📤 Save APK as artifact"
+        uses: actions/upload-artifact@v7
+        with:
+          name: Safirus-APK
+          path: Safirus.apk
+
+      - name: "🚀 Publish release (easy download)"
+        continue-on-error: true
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v1.${{ github.run_number }}
+          name: "Safirus build ${{ github.run_number }}"
+          body: "Debug APK for Android 7+. Needs Shizuku for module features."
+          files: Safirus.apk
+          make_latest: true
+
+      - name: "❌ Show what failed (only if the build failed)"
+        if: failure()
+        env:
+          S_UNPACK: ${{ steps.unpack.outcome }}
+          S_FIND: ${{ steps.find.outcome }}
+          S_CHECK: ${{ steps.check.outcome }}
+          S_JAVA: ${{ steps.java.outcome }}
+          S_ANDROID: ${{ steps.android.outcome }}
+          S_SDK: ${{ steps.sdk.outcome }}
+          S_GRADLE: ${{ steps.gradle.outcome }}
+          S_BUILD: ${{ steps.build.outcome }}
+          S_COLLECT: ${{ steps.collect.outcome }}
+        run: |
+          {
+            echo "## ❌ Build failed"
+            echo ""
+            echo "Take a screenshot of this box and send it to Claude."
+            echo ""
+            echo "| Step | Result |"
+            echo "|---|---|"
+            echo "| Unpack zip | $S_UNPACK |"
+            echo "| Find project | $S_FIND |"
+            echo "| Check files | $S_CHECK |"
+            echo "| Java 17 | $S_JAVA |"
+            echo "| Android SDK | $S_ANDROID |"
+            echo "| Android 15 install | $S_SDK |"
+            echo "| Gradle | $S_GRADLE |"
+            echo "| Build APK | $S_BUILD |"
+            echo "| Collect APK | $S_COLLECT |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for pair in "Unpack:$S_UNPACK" "Find project:$S_FIND" "Check files:$S_CHECK" "Java:$S_JAVA" "Android SDK:$S_ANDROID" "SDK install:$S_SDK" "Gradle:$S_GRADLE" "Build:$S_BUILD" "Collect:$S_COLLECT"; do
+            case "$pair" in *:failure) echo "::error title=This step failed::${pair%%:*}";; esac
+          done
+          LOG=$(find . -name build.log -not -path './.git/*' | head -1)
+          if [ -n "$LOG" ]; then
+            grep -E '^e: ' "$LOG" | head -10 | while IFS= read -r l; do echo "::error title=Kotlin error::$l"; done
+            {
+              echo ""
+              echo "### Main errors"
+              echo '```'
+              grep -nE '^e: |error:|What went wrong|Execution failed|Could not ' -A3 "$LOG" | head -60
+              echo '```'
+              echo "<details><summary>Last 40 log lines</summary>"
+              echo ""
+              echo '```'
+              tail -40 "$LOG"
+              echo '```'
+              echo "</details>"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
